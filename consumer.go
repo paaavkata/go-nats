@@ -163,7 +163,7 @@ type ConsumerConfig struct {
 	GroupID         string   // durable consumer name (one per consuming service); required
 	Topics          []string // legacy flat-subject topics; each topic is its own stream
 	AutoOffsetReset string   // "earliest" (default) or "latest" — applies on first creation only
-	MaxDeliver      int      // max delivery attempts before the server stops redelivering
+	MaxDeliver      int      // max delivery attempts before the server stops redelivering; 0 = default 5, -1 = unlimited
 	AckWait         time.Duration
 	RetryBackoff    time.Duration // base Nak delay after a handler error (doubles per delivery)
 	MaxRetryBackoff time.Duration // cap on the exponential Nak delay before jitter (default 60s)
@@ -608,12 +608,33 @@ func (c *Consumer) consumeIterator(ctx context.Context, sub subscription, cons j
 	}
 }
 
+// DeferError is the handler outcome "not now": the message is offered again
+// after Delay. Build it with Defer.
+type DeferError struct{ Delay time.Duration }
+
+func (e *DeferError) Error() string { return fmt.Sprintf("deferred for %v", e.Delay) }
+
+// Defer returns the handler outcome "not now, offer this message again after
+// delay". The consumer sends a Nak with exactly that delay and does not count
+// it as a failure: no dead-letter copy and no dead-letter metric, whatever the
+// delivery count. Every defer is still a delivery on the server, so a consumer
+// that defers must run with MaxDeliver -1 (unlimited); with a finite MaxDeliver
+// the server stops offering the message after the last delivery and it is
+// dropped without a dead-letter copy. Bound the wait in the handler, e.g. by
+// Message.Timestamp (the JetStream publish time).
+func Defer(delay time.Duration) error { return &DeferError{Delay: delay} }
+
 // handleMsg runs handler on one message and acks, naks or dead-letters it.
 func (c *Consumer) handleMsg(ctx context.Context, sub subscription, msg jetstream.Msg, handler func(*Message) error) {
 	topic := sub.topic
 	err := c.safeHandle(topic, handler, toMessage(topic, msg))
 	if err == nil {
 		_ = msg.Ack()
+		return
+	}
+	var deferred *DeferError
+	if errors.As(err, &deferred) {
+		_ = msg.NakWithDelay(deferred.Delay)
 		return
 	}
 	if c.lastDelivery(msg) {

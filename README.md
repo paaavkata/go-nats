@@ -32,6 +32,35 @@ after a jittered exponential delay, up to `MaxDeliver` attempts, then the
 message is dead-lettered. By default messages within one topic are processed
 serially (preserves order); different topics are consumed concurrently.
 
+## Defer outcome (v0.8.0)
+
+A handler that cannot process a message yet (no capacity, waiting on another
+system) returns `gonats.Defer(delay)`, also when wrapped (`errors.As`). The
+consumer sends a Nak with exactly `delay` and treats it as neither success nor
+failure: no error log, no `gonats_dead_letter_total`, no dead-letter copy,
+whatever the delivery count.
+
+```go
+err := consumer.ConsumeMessages(ctx, func(m *gonats.Message) error {
+    if time.Since(m.Timestamp) > maxWait {
+        return nil // give up: ack (publish your own failure event first)
+    }
+    if !haveRoom() {
+        return gonats.Defer(15 * time.Second)
+    }
+    return process(m)
+})
+```
+
+Every defer is still a delivery on the server. Run a deferring consumer with
+`MaxDeliver: -1` (unlimited); with a finite `MaxDeliver` the server stops
+offering the message after the last delivery and it is dropped without a
+dead-letter copy. Bound the wait in the handler instead, with
+`Message.Timestamp` (the time the message was stored on the stream; it does
+not change on redelivery). `MaxDeliver: -1` is kept by the defaults (only `0`
+becomes 5) and an existing durable with a finite `MaxDeliver` is updated to
+unlimited at the next start (durable reconciliation below).
+
 ## v0.6.0 changes
 
 - **Group ID required**: `NewConsumer` returns an error when `GroupID` is
@@ -140,7 +169,7 @@ standard `log` package unless `gonats.SetLogger(logger.Infof)` is called.
 - `nats.consumer.group_id`: durable consumer name (required, no default)
 - `nats.consumer.topics`: list of topics to consume
 - `nats.consumer.auto_offset_reset`: `earliest` (default) or `latest` — applies on first creation only
-- `nats.consumer.max_deliver`: max delivery attempts (default: 5)
+- `nats.consumer.max_deliver`: max delivery attempts (default: 5; `-1` = unlimited, see Defer outcome)
 - `nats.consumer.ack_wait`: redelivery timeout for unacked messages (default: `30s`)
 - `nats.consumer.retry_backoff`: base delay before redelivery after handler error, doubled per delivery and jittered (default: `2s`)
 - `nats.consumer.max_retry_backoff`: cap on that delay before jitter (default: `60s`)

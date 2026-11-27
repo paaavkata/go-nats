@@ -71,7 +71,9 @@ const (
 // (Topic, Offset) stays a unique, stable identity for dedupe keys. Subject is
 // the concrete subject the message was published on and AppID the scope token
 // parsed from it ("" for a legacy flat-subject message). TraceID is the
-// Trace-Id header ("" when the publisher had no trace id).
+// Trace-Id header ("" when the publisher had no trace id). Timestamp is the
+// time the message was stored on the stream (JetStream metadata); it does not
+// change on redelivery, so time.Since(Timestamp) is the message age.
 type Message struct {
 	Topic     string
 	Partition int32
