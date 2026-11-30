@@ -1,9 +1,13 @@
 # Go NATS Library
 
-Shared event-bus library for FileConvert microservices, backed by **NATS
-JetStream**. Drop-in successor to [`go-kafka`](../go-kafka) — same API shape
-(`Producer` / `Consumer` / `Message`, Viper constructors), so migration is
-mostly an import + config-key swap.
+Shared event-bus library for the platform's Go services, backed by **NATS
+JetStream**.
+
+- Import path: `github.com/paaavkata/go-nats` (package `gonats`).
+- Latest tag and consumers: see [../README.md](../README.md). NATS consumers need v0.7.1 or later.
+
+The API shape (`Producer` / `Consumer` / `Message`, Viper constructors) follows
+the archived go-kafka library, which no longer exists in the workspace.
 
 ## Concept mapping (Kafka → NATS)
 
@@ -92,7 +96,7 @@ unlimited at the next start (durable reconciliation below).
 - **Trace id**: a publish copies `ctx.Value("trace_id")` (the key go-server's
   request-id middleware sets) into the `Trace-Id` header. Consumers read it as
   `Message.TraceID`; `msg.Context(ctx)` returns ctx carrying it under
-  `"trace_id"` so go-logger `*Ctx` calls log it. No trace id in ctx means no
+  `"trace_id"` so go-logger `*Map(ctx, ...)` calls (`InfofMap` etc.) log it. No trace id in ctx means no
   header and a context without one.
 - **Dead-letter copies** keep all original headers including `Trace-Id`; the
   original `Nats-Msg-Id` moves to `Dlq-Original-Msg-Id` because the copy uses
@@ -192,7 +196,7 @@ producer, err := gonats.NewProducer(&gonats.ProducerConfig{
 if err != nil { ... }
 defer producer.Close()
 
-err = producer.SendMessage(appID, paymentEvent) // value is JSON-marshalled
+err = producer.SendMessage(key, paymentEvent) // key goes to Nats-Msg-Key; value is JSON-marshalled
 ```
 
 ### Consumer
@@ -244,7 +248,7 @@ c, _ := gonats.NewConsumer(&gonats.ConsumerConfig{URLs: urls, GroupID: "svc-grou
     Subscriptions: []gonats.TopicSubscription{gonats.SubscribeAllApps("job")}})
 ```
 
-## Migration notes (from go-kafka)
+## Historical: differences from go-kafka (archived 2026-09-21)
 
 - `Brokers []string` → `URLs []string`; env `KAFKA_BOOTSTRAP_SERVER` → `NATS_URL`
   (e.g. `nats://nats.data-dev.svc:4222`).
