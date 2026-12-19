@@ -127,10 +127,42 @@ unlimited at the next start (durable reconciliation below).
   `RetryBackoff` until it answers, so idle pods no longer stay unready after a
   missed heartbeat or a JetStream quorum loss. Use v0.7.1 or later.
 - **Metrics**: `Consumer.RegisterMetrics(prometheus.Registerer)` exposes
-  `gonats_dead_letter_total{topic}` and `gonats_handler_panics_total{topic}`.
+  `gonats_dead_letter_total{topic}` and `gonats_handler_panics_total{topic}`
+  (v0.9.0 adds more, see Metrics).
 - Fixed in the same release: a dead iterator used to hang the topic goroutine
   forever (the stop watcher waited for a ctx cancel that only happened after the
   loop returned), so the pod stayed Ready with no consumer.
+
+## Metrics (v0.9.0)
+
+Call `RegisterMetrics(mgr.Registry())` on every consumer and every producer, right after
+creating it. A second call on the same registry (a second consumer or producer) reuses the
+metrics already registered and returns nil. Without the call nothing is recorded and nothing
+panics.
+
+| Metric | Labels | From |
+|---|---|---|
+| `gonats_messages_handled_total` | `topic`, `result` (`ok`, `error`, `dead_letter`) | `Consumer.RegisterMetrics` |
+| `gonats_handler_duration_seconds` (histogram, default buckets) | `topic` | `Consumer.RegisterMetrics` |
+| `gonats_dead_letter_total` | `topic` | `Consumer.RegisterMetrics` |
+| `gonats_handler_panics_total` | `topic` | `Consumer.RegisterMetrics` |
+| `gonats_messages_published_total` | `topic`, `result` (`ok`, `error`) | `Producer.RegisterMetrics` |
+
+`topic` is the base topic (`ConsumerConfig.Topics`, `TopicSubscription.Topic`,
+`ProducerConfig.Topic`), never the app-scoped subject `<base>.<app>`, so it is bounded by the
+service's config. `error` means the handler failed and the message is redelivered (also a
+failed dead-letter publish); `dead_letter` means the last attempt failed and the message went
+to the dead-letter stream. A `Defer` outcome is not counted as handled; its run time is in the
+histogram. A publish counts `error` for a marshal failure or a missing JetStream ack.
+
+```go
+if err := consumer.RegisterMetrics(mgr.Registry()); err != nil {
+    logger.Fatalf("nats metrics: %v", err)
+}
+if err := producer.RegisterMetrics(mgr.Registry()); err != nil {
+    logger.Fatalf("nats metrics: %v", err)
+}
+```
 
 ## Configuration (Viper keys)
 

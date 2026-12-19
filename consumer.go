@@ -48,6 +48,8 @@ type Consumer struct {
 
 	deadLetters  *prometheus.CounterVec
 	handlerPanic *prometheus.CounterVec
+	handled      *prometheus.CounterVec
+	handlerDur   *prometheus.HistogramVec
 }
 
 // TopicSubscription selects which subjects of one base topic a consumer reads.
@@ -319,31 +321,65 @@ func (c *Consumer) setLoopErr(err error) {
 	c.mu.Unlock()
 }
 
-// RegisterMetrics registers the consumer's counters on reg:
+// RegisterMetrics registers the consumer's metrics on reg:
 //
-//	gonats_dead_letter_total{topic}     messages moved to the dead-letter stream
-//	gonats_handler_panics_total{topic}  handler panics recovered
+//	gonats_messages_handled_total{topic,result}  handler outcomes: ok, error (redelivered), dead_letter
+//	gonats_handler_duration_seconds{topic}       handler run time (histogram, default buckets)
+//	gonats_dead_letter_total{topic}              messages moved to the dead-letter stream
+//	gonats_handler_panics_total{topic}           handler panics recovered
 //
-// Call once per process (a second registration on the same registry errors).
+// topic is the base topic (ConsumerConfig.Topics, TopicSubscription.Topic),
+// never "<base>.<app>". A Defer outcome is not counted as handled (its run
+// time is). Call it on every consumer of the process: a second call on the
+// same registry reuses the metrics already registered. Without a call the
+// consumer records nothing.
 func (c *Consumer) RegisterMetrics(reg prometheus.Registerer) error {
-	dl := prometheus.NewCounterVec(prometheus.CounterOpts{
+	dl, err := registerOrReuse(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "gonats_dead_letter_total",
 		Help: "Messages copied to the dead-letter stream after exhausting MaxDeliver.",
-	}, []string{"topic"})
-	hp := prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "gonats_handler_panics_total",
-		Help: "Handler panics recovered by the consumer loop.",
-	}, []string{"topic"})
-	if err := reg.Register(dl); err != nil {
+	}, []string{"topic"}))
+	if err != nil {
 		return err
 	}
-	if err := reg.Register(hp); err != nil {
+	hp, err := registerOrReuse(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gonats_handler_panics_total",
+		Help: "Handler panics recovered by the consumer loop.",
+	}, []string{"topic"}))
+	if err != nil {
+		return err
+	}
+	handled, err := registerOrReuse(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gonats_messages_handled_total",
+		Help: "Messages handled by base topic and result (ok, error, dead_letter).",
+	}, []string{"topic", "result"}))
+	if err != nil {
+		return err
+	}
+	dur, err := registerOrReuse(reg, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "gonats_handler_duration_seconds",
+		Help:    "Message handler run time in seconds by base topic.",
+		Buckets: prometheus.DefBuckets,
+	}, []string{"topic"}))
+	if err != nil {
 		return err
 	}
 	c.mu.Lock()
-	c.deadLetters, c.handlerPanic = dl, hp
+	c.deadLetters, c.handlerPanic, c.handled, c.handlerDur = dl, hp, handled, dur
 	c.mu.Unlock()
 	return nil
+}
+
+// registerOrReuse registers col on reg, or returns the collector of the same
+// metric that is already registered there.
+func registerOrReuse[T prometheus.Collector](reg prometheus.Registerer, col T) (T, error) {
+	err := reg.Register(col)
+	var are prometheus.AlreadyRegisteredError
+	if errors.As(err, &are) {
+		if existing, ok := are.ExistingCollector.(T); ok {
+			return existing, nil
+		}
+	}
+	return col, err
 }
 
 func (c *Consumer) countDeadLetter(topic string) {
@@ -355,6 +391,25 @@ func (c *Consumer) countDeadLetter(topic string) {
 func (c *Consumer) countPanic(topic string) {
 	if c.handlerPanic != nil {
 		c.handlerPanic.WithLabelValues(topic).Inc()
+	}
+}
+
+// Results of gonats_messages_handled_total and gonats_messages_published_total.
+const (
+	resultOK         = "ok"
+	resultError      = "error"
+	resultDeadLetter = "dead_letter"
+)
+
+func (c *Consumer) countHandled(topic, result string) {
+	if c.handled != nil {
+		c.handled.WithLabelValues(topic, result).Inc()
+	}
+}
+
+func (c *Consumer) observeHandler(topic string, start time.Time) {
+	if c.handlerDur != nil {
+		c.handlerDur.WithLabelValues(topic).Observe(time.Since(start).Seconds())
 	}
 }
 
@@ -627,8 +682,11 @@ func Defer(delay time.Duration) error { return &DeferError{Delay: delay} }
 // handleMsg runs handler on one message and acks, naks or dead-letters it.
 func (c *Consumer) handleMsg(ctx context.Context, sub subscription, msg jetstream.Msg, handler func(*Message) error) {
 	topic := sub.topic
+	start := time.Now()
 	err := c.safeHandle(topic, handler, toMessage(topic, msg))
+	c.observeHandler(topic, start)
 	if err == nil {
+		c.countHandled(topic, resultOK)
 		_ = msg.Ack()
 		return
 	}
@@ -645,15 +703,18 @@ func (c *Consumer) handleMsg(ctx context.Context, sub subscription, msg jetstrea
 		if dlqErr := c.deadLetter(ctx, sub, msg, err); dlqErr != nil {
 			logPrintf("dead-letter publish failed topic=%q subject=%q msg_id=%q: %v (handler error: %v)",
 				topic, msg.Subject(), msg.Headers().Get(MsgIDHeader), dlqErr, err)
+			c.countHandled(topic, resultError)
 			_ = msg.NakWithDelay(c.nakDelay(msg))
 			return
 		}
 		c.countDeadLetter(topic)
+		c.countHandled(topic, resultDeadLetter)
 		logPrintf("dead-lettered topic=%q subject=%q after %d deliveries: %v", topic, msg.Subject(), c.config.MaxDeliver, err)
 		_ = msg.Term()
 		return
 	}
 	// Redeliver after backoff.
+	c.countHandled(topic, resultError)
 	_ = msg.NakWithDelay(c.nakDelay(msg))
 }
 

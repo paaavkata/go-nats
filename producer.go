@@ -8,6 +8,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/spf13/viper"
 )
 
@@ -24,6 +25,25 @@ type Producer struct {
 	topic  string
 	scoped bool // stream captures "<topic>.*"; SendScoped* allowed
 	config *ProducerConfig
+
+	published *prometheus.CounterVec
+}
+
+// RegisterMetrics registers gonats_messages_published_total{topic,result} on
+// reg: publishes by base topic (Topic, never "<base>.<app>") and result (ok,
+// error). Call it on every producer of the process: a second call on the same
+// registry reuses the metric already registered. Without a call the producer
+// records nothing.
+func (p *Producer) RegisterMetrics(reg prometheus.Registerer) error {
+	pub, err := registerOrReuse(reg, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gonats_messages_published_total",
+		Help: "Messages published by base topic and result (ok, error).",
+	}, []string{"topic", "result"}))
+	if err != nil {
+		return err
+	}
+	p.published = pub
+	return nil
 }
 
 // ProducerConfig holds the configuration for producers.
@@ -177,6 +197,7 @@ func (p *Producer) SendScopedWithMsgID(ctx context.Context, appID, key, msgID st
 func (p *Producer) publish(ctx context.Context, subject, key, msgID string, value interface{}) error {
 	jsonValue, err := json.Marshal(value)
 	if err != nil {
+		p.countPublished(resultError)
 		return fmt.Errorf("failed to marshal message: %w", err)
 	}
 
@@ -196,7 +217,15 @@ func (p *Producer) publish(ctx context.Context, subject, key, msgID string, valu
 	}
 
 	if _, err := p.js.PublishMsg(ctx, msg); err != nil {
+		p.countPublished(resultError)
 		return fmt.Errorf("failed to send message to %q: %w", subject, err)
 	}
+	p.countPublished(resultOK)
 	return nil
+}
+
+func (p *Producer) countPublished(result string) {
+	if p.published != nil {
+		p.published.WithLabelValues(p.topic, result).Inc()
+	}
 }
